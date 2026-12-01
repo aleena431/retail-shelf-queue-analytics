@@ -30,7 +30,8 @@ def evaluate_queue(metrics: dict[str, Any], thresholds: DecisionThresholds,
                    frame_index: int) -> dict[str, Any]:
     """Apply deterministic rules and return the Day 4 JSON contract."""
     queue_length = max(0, int(metrics.get("queue_length", 0)))
-    avg_wait_sec = max(0.0, float(metrics.get("avg_wait_sec", 0.0)))
+    raw_wait = metrics.get("avg_wait_sec")
+    avg_wait_sec = None if raw_wait is None else max(0.0, float(raw_wait))
     alerts = list(metrics.get("alerts", []))
     rule_hits: list[str] = []
 
@@ -43,11 +44,11 @@ def evaluate_queue(metrics: dict[str, Any], thresholds: DecisionThresholds,
         alerts.append({"type": "queue_threshold", "severity": "warning",
                        "queue_length": queue_length})
 
-    if avg_wait_sec >= thresholds.wait_critical_sec:
+    if avg_wait_sec is not None and avg_wait_sec >= thresholds.wait_critical_sec:
         rule_hits.append("wait_critical")
         alerts.append({"type": "average_wait_threshold", "severity": "critical",
                        "avg_wait_sec": round(avg_wait_sec, 2)})
-    elif avg_wait_sec >= thresholds.wait_warning_sec:
+    elif avg_wait_sec is not None and avg_wait_sec >= thresholds.wait_warning_sec:
         rule_hits.append("wait_warning")
         alerts.append({"type": "average_wait_threshold", "severity": "warning",
                        "avg_wait_sec": round(avg_wait_sec, 2)})
@@ -67,7 +68,7 @@ def evaluate_queue(metrics: dict[str, Any], thresholds: DecisionThresholds,
         "timestamp_utc": datetime.now(timezone.utc).isoformat(timespec="seconds"),
         "frame_index": int(frame_index),
         "queue_length": queue_length,
-        "avg_wait_sec": round(avg_wait_sec, 2),
+        "avg_wait_sec": round(avg_wait_sec, 2) if avg_wait_sec is not None else None,
         "status": status,
         "recommendation": recommendation,
         "rule_hits": rule_hits,
@@ -102,8 +103,10 @@ def annotate_frame(frame: np.ndarray, polygon: np.ndarray,
     annotated = cv2.addWeighted(overlay, 0.78, annotated, 0.22, 0)
     scale = max(0.45, min(0.8, width / 1000.0))
     thickness = max(1, int(round(scale * 2)))
+    wait_value = result.get("avg_wait_sec")
+    wait_label = f"{wait_value:.1f}s" if wait_value is not None else "n/a"
     cv2.putText(annotated,
-                f"Queue: {result['queue_length']}  Avg wait: {result['avg_wait_sec']:.1f}s  Status: {status.upper()}",
+                f"Queue: {result['queue_length']}  Avg wait: {wait_label}  Status: {status.upper()}",
                 (12, max(24, int(31 * scale / 0.7))), cv2.FONT_HERSHEY_SIMPLEX,
                 scale, color, thickness, cv2.LINE_AA)
     short_action = result["recommendation"][:100]

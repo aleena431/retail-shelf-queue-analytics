@@ -97,3 +97,47 @@ A still image can provide a one-frame queue count, decision, JSON record, and an
 The default decision rules mark a queue as `warning` at 4 people or 60 seconds average wait, and `critical` at 8 people or 120 seconds. Change them with `--queue-warning`, `--queue-critical`, `--wait-warning`, and `--wait-critical`. They are configurable starting values, not store-calibrated targets.
 
 The standardized per-frame JSON contract includes `schema_version`, `timestamp_utc`, `frame_index`, `queue_length`, `avg_wait_sec`, `status`, `recommendation`, `rule_hits`, `alerts`, `annotated_frame`, and `annotated_video`. Outputs are saved under `output/day4/`: `metrics.jsonl` (all processed frames), `metrics.json` (the final snapshot and configured thresholds), `latest_annotated.jpg`, and an annotated MP4. Add `--show` to view the annotated frames while processing.
+
+
+## Day 5 reusable frame API and analytics CSV
+
+`retail_analytics.py` exposes `RetailAnalytics.process_frame(frame, frame_index, timestamp_sec, track)` for reuse in scripts, APIs, or a UI. It returns `(metrics, annotated_frame)`. Pass clip time in seconds when processing recorded video; still-image mode has no dwell-time information and reports zero wait.
+
+Example for one of your dataset images:
+
+```python
+import cv2
+from retail_analytics import RetailAnalytics, CsvAnalyticsLogger
+
+frame = cv2.imread(r"C:\path\to\dataset\sample.jpg")
+roi = [(100, 100), (500, 100), (520, 400), (80, 400)]
+with CsvAnalyticsLogger("output/day5/metrics.csv") as logger:
+    analytics = RetailAnalytics(roi=roi, csv_logger=logger, source="sample.jpg")
+    metrics, annotated = analytics.process_frame(frame, track=False)
+cv2.imwrite("output/day5/latest_annotated.jpg", annotated)
+print(metrics)
+```
+
+The command-line monitor uses this same class and appends one row per frame to local-time `output/day5/metrics.csv`. Structured output remains available as `metrics.jsonl` and final `metrics.json`; the annotated image/video is saved beside them. The CSV includes local and UTC timestamps, queue count, average wait, status, recommendation, rules hit, and alerts. `queue_dwell.py` contains the reusable per-track timer; `decision_rules.py` holds configurable decision thresholds and the annotation helper.
+
+
+## Day 6 privacy middleware and central metrics API
+
+The shared `privacy_middleware.py` filter blurs the estimated head region for every detected person before an annotated frame is displayed or saved. Raw frames stay local for YOLO/ByteTrack inference; the central API client sends only a JSON metrics allow-list (no image or video bytes). `spatial_cv.py` and the reusable `RetailAnalytics.process_frame` class use the same blur helper; both post JSON-only events to the API. Spatial events set `avg_wait_sec` to `null` because that module does not calculate dwell time.
+
+Start the central FastAPI service in one PowerShell window:
+
+```powershell
+.\.venv\Scripts\python.exe -m uvicorn baseline:app --host 127.0.0.1 --port 8000
+```
+
+Run the CV pipeline in another window; it posts each frame's metrics to `POST /metrics`, saves local CSV/JSON and sanitized annotated media under `output/day6`, and continues local processing if the API is temporarily unavailable:
+
+```powershell
+.\.venv\Scripts\python.exe checkout_queue_monitor.py `
+  --source "C:\path\to\dataset\sample.jpg" `
+  --roi 100,100 500,100 520,400 80,400 `
+  --output-dir output/day6
+```
+
+Check `GET http://127.0.0.1:8000/metrics/latest` for the latest received event. The API appends JSON lines to `output/api/metrics.jsonl`; set `METRICS_LOG_PATH` to choose another local log path. To work offline, add `--no-api`.

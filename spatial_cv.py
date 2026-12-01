@@ -17,6 +17,10 @@ import cv2
 import numpy as np
 from ultralytics import YOLO
 
+from api_client import MetricsApiClient
+from decision_rules import DecisionThresholds, evaluate_queue
+from privacy_middleware import apply_privacy_blur
+
 IMAGE_SUFFIXES = {".jpg", ".jpeg", ".png", ".bmp", ".webp"}
 
 
@@ -37,7 +41,9 @@ def parse_normalized_polygon(values: list[str] | None) -> list[tuple[float, floa
 class SpatialOverlayProcessor:
     def __init__(self, model_path: str, rows: int, cols: int,
                  roi_normalized: list[tuple[float, float]], line_y: float,
-                 blur_faces: bool = True) -> None:
+                 blur_faces: bool = True,
+                 metrics_client: MetricsApiClient | None = None,
+                 source: str = "") -> None:
         if rows < 1 or cols < 1:
             raise ValueError("grid rows and columns must be positive")
         if not 0.0 < line_y < 1.0:
@@ -48,6 +54,10 @@ class SpatialOverlayProcessor:
         self.roi_normalized = roi_normalized
         self.line_y = line_y
         self.blur_faces = blur_faces
+        self.metrics_client = metrics_client
+        self.source = source
+        self.thresholds = DecisionThresholds()
+        self.last_decision: dict[str, Any] | None = None
         self.previous_line_side: dict[int, int] = {}
         self.crossing_events: list[dict[str, Any]] = []
         self.heatmap: np.ndarray | None = None
@@ -75,28 +85,21 @@ class SpatialOverlayProcessor:
         else:
             result = self.model.predict(frame, classes=[0], device="cpu", verbose=False)[0]
 
-        annotated = frame.copy()
-
         detections: list[tuple[int | None, tuple[int, int, int, int], tuple[int, int], bool]] = []
         boxes = result.boxes
+        coords = boxes.xyxy.cpu().numpy() if boxes is not None else np.empty((0, 4))
+        if self.blur_faces:
+            annotated, blurred_count = apply_privacy_blur(frame, coords)
+            self.head_blur_count += blurred_count
+        else:
+            annotated = frame.copy()
         if boxes is not None:
-            coords = boxes.xyxy.cpu().numpy()
             scores = boxes.conf.cpu().tolist()
             ids = boxes.id.int().cpu().tolist() if track and boxes.id is not None else [None] * len(coords)
             counts = [[0 for _ in range(self.cols)] for _ in range(self.rows)]
             roi_count = 0
             for (x1, y1, x2, y2), confidence, track_id in zip(coords, scores, ids):
                 ix1, iy1, ix2, iy2 = map(int, (x1, y1, x2, y2))
-                if self.blur_faces:
-                    # Blur the head/face area estimated from the top of the
-                    # person box; this works without a separate face model.
-                    px1, px2 = max(0, ix1), min(width, ix2)
-                    py1, py2 = max(0, iy1), min(height, iy1 + max(1, int((iy2 - iy1) * 0.30)))
-                    region = annotated[py1:py2, px1:px2]
-                    if region.size and min(region.shape[:2]) >= 3:
-                        kernel = min(31, max(3, (min(region.shape[:2]) // 2) | 1))
-                        annotated[py1:py2, px1:px2] = cv2.GaussianBlur(region, (kernel, kernel), 0)
-                        self.head_blur_count += 1
                 foot = (int((x1 + x2) / 2), int(y2))
                 inside = cv2.pointPolygonTest(polygon, (float(foot[0]), float(foot[1])), False) >= 0
                 detections.append((track_id, (ix1, iy1, ix2, iy2), foot, inside))
@@ -156,6 +159,26 @@ class SpatialOverlayProcessor:
             cv2.putText(annotated, label, (x1, max(16, y1 - 5)),
                         cv2.FONT_HERSHEY_SIMPLEX, 0.5, color, 2, cv2.LINE_AA)
 
+        event = evaluate_queue(
+            {"queue_length": self.last_roi_count, "avg_wait_sec": None, "alerts": []},
+            self.thresholds, self.frame_count,
+        )
+        event.update({
+            "module": "spatial_cv",
+            "source": Path(self.source).name if self.source else "",
+            "media_time_sec": None,
+            "privacy_blurred_regions": blurred_count if self.blur_faces else 0,
+            "spatial_metrics": {
+                "person_detections_total": self.total_detections,
+                "people_in_roi_last_frame": self.last_roi_count,
+                "line_crossings_total": len(self.crossing_events),
+                "grid_occupancy_last_frame": self.last_grid_counts,
+            },
+        })
+        self.last_decision = event
+        if self.metrics_client is not None:
+            self.metrics_client.send(event)
+
         cv2.putText(annotated, f"ROI: {self.last_roi_count}  Crossings: {len(self.crossing_events)}",
                     (12, 26), cv2.FONT_HERSHEY_SIMPLEX, 0.65, (40, 240, 40), 2, cv2.LINE_AA)
         self.last_frame = annotated.copy()
@@ -190,12 +213,15 @@ class SpatialOverlayProcessor:
 
 def process_source(source: str, output_dir: Path, model_path: str, rows: int, cols: int,
                    roi: list[tuple[float, float]], line_y: float,
-                   blur_faces: bool) -> dict[str, Any]:
+                   blur_faces: bool,
+                   metrics_api_url: str | None = "http://127.0.0.1:8000/metrics") -> dict[str, Any]:
     output_dir.mkdir(parents=True, exist_ok=True)
     source_path = Path(source)
     is_camera = source.isdecimal()
     is_image = not is_camera and source_path.suffix.lower() in IMAGE_SUFFIXES
-    processor = SpatialOverlayProcessor(model_path, rows, cols, roi, line_y, blur_faces)
+    metrics_client = MetricsApiClient(metrics_api_url) if metrics_api_url else None
+    processor = SpatialOverlayProcessor(model_path, rows, cols, roi, line_y, blur_faces,
+                                        metrics_client=metrics_client, source=source)
 
     if is_image:
         frame = cv2.imread(str(source_path))
@@ -231,7 +257,8 @@ def process_source(source: str, output_dir: Path, model_path: str, rows: int, co
     heatmap_path = output_dir / "heatmap.png"
     processor.save_heatmap(heatmap_path)
     metrics = processor.metrics()
-    metrics.update({"source": source, "overlay": str(overlay_path), "heatmap": str(heatmap_path)})
+    metrics.update({"source": source, "overlay": str(overlay_path), "heatmap": str(heatmap_path),
+                    "last_decision": processor.last_decision})
     metrics_path = output_dir / "metrics.json"
     metrics_path.write_text(json.dumps(metrics, indent=2), encoding="utf-8")
     return metrics
@@ -247,12 +274,16 @@ def main() -> None:
     parser.add_argument("--roi", nargs="+", metavar="X,Y",
                         help="Normalized polygon vertices (0 to 1), e.g. 0.1,0.2 0.9,0.2 0.9,0.9")
     parser.add_argument("--line-y", type=float, default=0.65, help="Normalized horizontal line position (0 to 1)")
-    parser.add_argument("--no-head-blur", action="store_true", help="Disable blur over detected person head regions")
+    parser.add_argument("--no-head-blur", action="store_true", help="Disable head-region blur (not recommended for privacy)")
+    parser.add_argument("--api-url", default="http://127.0.0.1:8000/metrics",
+                        help="Central JSON metrics endpoint")
+    parser.add_argument("--no-api", action="store_true", help="Run locally without posting metrics")
     args = parser.parse_args()
     roi = parse_normalized_polygon(args.roi)
     metrics = process_source(args.source, Path(args.output_dir), args.model,
                              args.grid_rows, args.grid_cols, roi,
-                             args.line_y, blur_faces=not args.no_head_blur)
+                             args.line_y, blur_faces=not args.no_head_blur,
+                             metrics_api_url=None if args.no_api else args.api_url)
     print(json.dumps(metrics, indent=2))
 
 
