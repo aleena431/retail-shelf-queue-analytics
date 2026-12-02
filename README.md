@@ -141,3 +141,16 @@ Run the CV pipeline in another window; it posts each frame's metrics to `POST /m
 ```
 
 Check `GET http://127.0.0.1:8000/metrics/latest` for the latest received event. The API appends JSON lines to `output/api/metrics.jsonl`; set `METRICS_LOG_PATH` to choose another local log path. To work offline, add `--no-api`.
+
+
+## Day 7 tracking and CPU tuning
+
+The queue monitor can recover a brief ByteTrack ID change by matching a new foot point to a nearby recently missing track. The default match radius is 100 pixels and the prior dwell/alert state carries over. Threshold alerts require three consecutive sampled frames and re-arm after two frames below threshold. One-time per-track long-wait alerts remain one-shot.
+
+Use `--frame-skip 2` to run YOLO once every two input frames; `1` (the default) processes every frame. Recorded video timestamps still use original clip frame positions, and the annotated output video uses the correspondingly reduced playback rate. Increase `--frame-skip` on slower laptops; this can miss very brief changes. The other tuning options are `--id-switch-distance 100`, `--alert-confirm-frames 3`, and `--alert-clear-frames 2`.
+
+Run the no-camera Day 7 simulation to check ID continuity and false-alert debounce:
+
+```powershell
+.\.venv\Scripts\python.exe demo_day7_tuning.py
+```

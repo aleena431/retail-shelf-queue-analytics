@@ -10,6 +10,58 @@ import cv2
 import numpy as np
 
 
+class AlertDebouncer:
+    """Require sustained threshold alerts and re-arm only after a clear period."""
+
+    def __init__(self, enter_frames: int = 3, clear_frames: int = 2) -> None:
+        if enter_frames < 1 or clear_frames < 1:
+            raise ValueError("debounce frame counts must be at least 1")
+        self.enter_frames = enter_frames
+        self.clear_frames = clear_frames
+        self._pending: dict[tuple[str, str], tuple[int, dict[str, Any]]] = {}
+        self._active: set[tuple[str, str]] = set()
+        self._clear_counts: dict[tuple[str, str], int] = {}
+
+    @staticmethod
+    def _key(alert: dict[str, Any]) -> tuple[str, str]:
+        return str(alert.get("type", "unknown")), str(alert.get("severity", ""))
+
+    def update(self, alerts: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        """Return one alert after N consecutive frames; suppress repeats until clear."""
+        immediate = [alert for alert in alerts if alert.get("type") not in {
+            "queue_threshold", "average_wait_threshold"
+        }]
+        sustained = {self._key(alert): alert for alert in alerts if alert.get("type") in {
+            "queue_threshold", "average_wait_threshold"
+        }}
+        emitted = list(immediate)
+
+        for key in list(self._active):
+            if key in sustained:
+                self._clear_counts[key] = 0
+            else:
+                self._clear_counts[key] = self._clear_counts.get(key, 0) + 1
+                if self._clear_counts[key] >= self.clear_frames:
+                    self._active.remove(key)
+                    self._clear_counts.pop(key, None)
+
+        for key in list(self._pending):
+            if key not in sustained:
+                self._pending.pop(key, None)
+
+        for key, alert in sustained.items():
+            if key in self._active:
+                continue
+            count = self._pending.get(key, (0, alert))[0] + 1
+            self._pending[key] = (count, alert)
+            if count >= self.enter_frames:
+                emitted.append(alert)
+                self._active.add(key)
+                self._pending.pop(key, None)
+                self._clear_counts[key] = 0
+        return emitted
+
+
 @dataclass(frozen=True)
 class DecisionThresholds:
     """Operational thresholds; tune these for the store and camera view."""

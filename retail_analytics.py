@@ -14,7 +14,7 @@ import numpy as np
 from ultralytics import YOLO
 
 from api_client import MetricsApiClient
-from decision_rules import DecisionThresholds, annotate_frame, evaluate_queue
+from decision_rules import AlertDebouncer, DecisionThresholds, annotate_frame, evaluate_queue
 from privacy_middleware import apply_privacy_blur
 from queue_dwell import QueueDwellMonitor
 
@@ -85,13 +85,19 @@ class RetailAnalytics:
                  alert_after_sec: float = 60.0,
                  csv_logger: CsvAnalyticsLogger | None = None,
                  api_client: MetricsApiClient | None = None,
-                 source: str = "") -> None:
+                 source: str = "",
+                 id_switch_distance_px: float = 100.0,
+                 alert_confirm_frames: int = 3,
+                 alert_clear_frames: int = 2) -> None:
         if roi is None:
             raise ValueError("roi must contain at least three (x, y) points")
         self.model = YOLO(model_path)
         self.roi = np.asarray(roi, dtype=np.int32)
-        self.monitor = QueueDwellMonitor(self.roi, alert_after_sec=alert_after_sec)
+        self.monitor = QueueDwellMonitor(self.roi, alert_after_sec=alert_after_sec,
+                                         id_switch_distance_px=id_switch_distance_px)
         self.thresholds = thresholds or DecisionThresholds()
+        self.alert_debouncer = AlertDebouncer(enter_frames=alert_confirm_frames,
+                                              clear_frames=alert_clear_frames)
         self.csv_logger = csv_logger
         self.api_client = api_client
         self.source = source
@@ -129,6 +135,7 @@ class RetailAnalytics:
             media_time = 0.0 if not track else time.monotonic()
         queue_metrics = self.monitor.update(people, now=media_time)
         metrics = evaluate_queue(queue_metrics, self.thresholds, frame_index)
+        metrics["alerts"] = self.alert_debouncer.update(metrics["alerts"])
         metrics["module"] = "retail_analytics"
         metrics["source"] = Path(self.source).name if self.source else ""
         metrics["media_time_sec"] = round(timestamp_sec, 3) if timestamp_sec is not None else None
