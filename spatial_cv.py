@@ -63,6 +63,9 @@ class SpatialOverlayProcessor:
         self.heatmap: np.ndarray | None = None
         self.last_frame: np.ndarray | None = None
         self.last_grid_counts: list[list[int]] = []
+        self.last_people: dict[int, tuple[int, int]] = {}
+        self.last_person_boxes: list[tuple[int, int, int, int]] = []
+        self.last_blurred_count = 0
         self.last_roi_count = 0
         self.total_detections = 0
         self.frame_count = 0
@@ -93,14 +96,21 @@ class SpatialOverlayProcessor:
             self.head_blur_count += blurred_count
         else:
             annotated = frame.copy()
+            blurred_count = 0
+        self.last_blurred_count = blurred_count
+        self.last_people = {}
+        self.last_person_boxes = []
         if boxes is not None:
             scores = boxes.conf.cpu().tolist()
             ids = boxes.id.int().cpu().tolist() if track and boxes.id is not None else [None] * len(coords)
             counts = [[0 for _ in range(self.cols)] for _ in range(self.rows)]
             roi_count = 0
-            for (x1, y1, x2, y2), confidence, track_id in zip(coords, scores, ids):
+            for detection_index, ((x1, y1, x2, y2), confidence, track_id) in enumerate(zip(coords, scores, ids)):
                 ix1, iy1, ix2, iy2 = map(int, (x1, y1, x2, y2))
                 foot = (int((x1 + x2) / 2), int(y2))
+                self.last_person_boxes.append((ix1, iy1, ix2, iy2))
+                stable_id = int(track_id) if track_id is not None else -(self.frame_count * 10000 + detection_index + 1)
+                self.last_people[stable_id] = foot
                 inside = cv2.pointPolygonTest(polygon, (float(foot[0]), float(foot[1])), False) >= 0
                 detections.append((track_id, (ix1, iy1, ix2, iy2), foot, inside))
                 self.total_detections += 1
